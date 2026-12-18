@@ -40,15 +40,39 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// The camera a stream uses when the computer does not ask for one (§5):
+    /// front unless the user picked the other one on the phone.
+    @Published private(set) var webcamCamera: CameraStreamRequest.Camera
+
     /// The running webcam stream, for the notice on screen.
     struct WebcamStream: Equatable {
         let hostName: String?
-        let camera: CameraStreamRequest.Camera
+        var camera: CameraStreamRequest.Camera
         let size: VideoSize
         var fps: Int
+        /// The other camera delivers the same size and frame rate.
+        let canSwitch: Bool
     }
 
     @Published private(set) var webcam: WebcamStream?
+
+    /// The preview without a stream, while it runs (§5 "Preview").
+    struct CameraPreviewInfo: Equatable {
+        var camera: CameraStreamRequest.Camera
+        let canSwitch: Bool
+    }
+
+    @Published private(set) var cameraPreview: CameraPreviewInfo?
+    /// The preview screen is open.
+    @Published private(set) var previewShown = false
+    /// Why the preview shows nothing although it should.
+    @Published private(set) var previewProblem: String?
+    @Published private(set) var switchingCamera = false
+    /// Clockwise quarter turns that show the picture upright on the screen;
+    /// not 0 while the phone lies in landscape (the UI stays in portrait).
+    @Published private(set) var previewQuarterTurns = 0
+    /// Every picture the camera renders, for the previews on screen.
+    let previewSink = PreviewSink()
 
     @Published var deskMode: Bool {
         didSet {
@@ -72,7 +96,15 @@ final class AppModel: ObservableObject {
     private var webcamJob: WebcamJob?
     /// Set while a camera.start is setting up, so a second one gets busy.
     private var webcamStarting = false
+    /// The camera running for the preview alone; a stream takes it over.
+    private var previewStreamer: CameraStreamer?
+    /// Starts and stops the camera strictly one after the other, so a preview
+    /// never starts after a stream took the camera over.
+    private let cameraQueue = DispatchQueue(label: "net.geraldhofbauer.phonekey.camera-control", qos: .userInitiated)
     private var orientationObserver: NSObjectProtocol?
+    /// The UI turns only between the two portraits: it stands the way the
+    /// phone last stood in portrait.
+    private var lastPortrait = AVCaptureVideoOrientation.portrait
 
     private struct WebcamJob {
         let session: PhoneSession
@@ -84,6 +116,8 @@ final class AppModel: ObservableObject {
     init() {
         photosAllowed = UserDefaults.standard.bool(forKey: "photosAllowed")
         webcamAllowed = UserDefaults.standard.bool(forKey: "webcamAllowed")
+        webcamCamera = UserDefaults.standard.string(forKey: "webcamCamera")
+            .flatMap(CameraStreamRequest.Camera.init(rawValue:)) ?? .front
         deskMode = UserDefaults.standard.bool(forKey: "deskMode")
         UIDevice.current.isBatteryMonitoringEnabled = true
         // The property initializer ran before monitoring was on and saw "unknown".
@@ -132,9 +166,11 @@ final class AppModel: ObservableObject {
         case .active:
             server?.start()
             applyDeskMode()
+            startPreviewIfWanted()
         case .background:
             server?.stop()
             restoreBrightness()
+            stopPreview() // iOS takes the camera away in the background
         default:
             break
         }
@@ -277,9 +313,9 @@ final class AppModel: ObservableObject {
 
     nonisolated private func startWebcam(_ request: Request, _ session: PhoneSession) async throws {
         let id = request.id
-        let wanted = try CameraStreamRequest(request)
-        let (stream, orientation, hostName) = try await MainActor.run {
-            () -> (UInt32, AVCaptureVideoOrientation, String?) in
+        let (wanted, stream, orientation, hostName, preview) = try await MainActor.run {
+            () -> (CameraStreamRequest, UInt32, AVCaptureVideoOrientation, String?, CameraStreamer?) in
+            let wanted = try CameraStreamRequest(request, defaultCamera: webcamCamera)
             guard webcamAllowed else {
                 throw ErrorMessage(id: id, code: .cameraStreamDisabled, message: "The webcam is switched off in PhoneKey.")
             }
@@ -290,11 +326,13 @@ final class AppModel: ObservableObject {
                 throw ErrorMessage(id: id, code: .busy, message: "The camera is in use.")
             }
             webcamStarting = true
+            // The stream takes the camera over from the preview (§5 "Preview").
+            let preview = takePreviewStreamer()
             defer { nextStream &+= 1 }
-            return (nextStream, currentVideoOrientation(), session.hostKey.flatMap { hosts.name(for: $0) })
+            return (wanted, nextStream, currentVideoOrientation(), session.hostKey.flatMap { hosts.name(for: $0) }, preview)
         }
 
-        let streamer = CameraStreamer(request: wanted, orientation: orientation)
+        let streamer = CameraStreamer(request: wanted, orientation: orientation, sink: previewSink)
         streamer.onStop = { [weak self] reason in
             Task { @MainActor in self?.webcamStoppedOnItsOwn(stream: stream, reason: reason) }
         }
@@ -306,9 +344,16 @@ final class AppModel: ObservableObject {
             }
         }
         do {
-            try await Task.detached(priority: .userInitiated) { try streamer.start() }.value
+            try await onCameraQueue {
+                preview?.stop()
+                try streamer.start()
+            }
         } catch {
-            await MainActor.run { webcamStarting = false }
+            await MainActor.run {
+                webcamStarting = false
+                startPreviewIfWanted()
+                stopWatchingOrientationIfIdle()
+            }
             log.error("Webcam did not start: \(String(describing: error), privacy: .public)")
             if case CameraStreamer.StartError.noFormat = error {
                 throw ErrorMessage(id: id, code: .unsupported, message: "The camera cannot deliver this.")
@@ -323,8 +368,12 @@ final class AppModel: ObservableObject {
                                                         height: streamer.size.height, fps: fps,
                                                         camera: wanted.camera.rawValue))
         } catch {
-            streamer.stop()
-            await MainActor.run { webcamStarting = false }
+            try? await onCameraQueue { streamer.stop() }
+            await MainActor.run {
+                webcamStarting = false
+                startPreviewIfWanted()
+                stopWatchingOrientationIfIdle()
+            }
             throw error
         }
 
@@ -335,7 +384,8 @@ final class AppModel: ObservableObject {
             }
             let job = WebcamJob(session: session, stream: stream, streamer: streamer, sender: sender)
             webcamJob = job
-            webcam = WebcamStream(hostName: hostName, camera: wanted.camera, size: streamer.size, fps: fps)
+            webcam = WebcamStream(hostName: hostName, camera: wanted.camera, size: streamer.size, fps: fps,
+                                  canSwitch: streamer.canSwitch)
             watchOrientation()
             // It may have ended while the answer went out.
             if let reason = streamer.endedReason {
@@ -393,27 +443,170 @@ final class AppModel: ObservableObject {
         Task { try? await job.session.send(CameraStoppedMessage(id: nil, stream: job.stream, reason: reason)) }
     }
 
-    /// The streamer ended by itself (interruption, heat, failure).
+    /// The streamer ended by itself (interruption, heat, failure). An open
+    /// preview does not take the camera straight back; it says why.
     private func webcamStoppedOnItsOwn(stream: UInt32, reason: CameraStoppedMessage.Reason) {
         guard let job = webcamJob, job.stream == stream else { return }
         log.notice("Webcam stopped: \(reason.rawValue, privacy: .public)")
-        endWebcam(job)
+        endWebcam(job, previewAfter: false)
+        if previewShown { previewProblem = Self.stopText(reason) }
         Task { try? await job.session.send(CameraStoppedMessage(id: nil, stream: job.stream, reason: reason)) }
     }
 
-    private func endWebcam(_ job: WebcamJob) {
+    private func endWebcam(_ job: WebcamJob, previewAfter: Bool = true) {
         webcamJob = nil
         webcam = nil
         job.streamer.onStop = nil
         job.streamer.onFpsChange = nil
         let streamer = job.streamer
-        DispatchQueue.global(qos: .userInitiated).async { streamer.stop() }
+        cameraQueue.async { streamer.stop() }
         job.sender.cancel()
-        if let observer = orientationObserver {
-            NotificationCenter.default.removeObserver(observer)
-            orientationObserver = nil
-            UIDevice.current.endGeneratingDeviceOrientationNotifications()
+        // The preview screen is still open: it goes on without the stream.
+        if previewAfter { startPreviewIfWanted() }
+        stopWatchingOrientationIfIdle()
+    }
+
+    /// Runs blocking camera work on `cameraQueue`, in order.
+    nonisolated private func onCameraQueue<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            cameraQueue.async { continuation.resume(with: Result { try body() }) }
         }
+    }
+
+    // MARK: Preview and switching cameras (§5 "Preview", "Switching cameras")
+
+    /// The preview screen appeared or went away.
+    func setPreviewShown(_ shown: Bool) {
+        guard shown != previewShown else { return }
+        previewShown = shown
+        previewProblem = nil
+        if shown {
+            startPreviewIfWanted()
+        } else {
+            stopPreview()
+        }
+    }
+
+    /// The user picked a camera on the phone. It becomes the default, and a
+    /// running stream or preview switches to it; a stream tells its computer.
+    func selectCamera(_ camera: CameraStreamRequest.Camera) {
+        log.notice("Camera picked on the phone: \(camera.rawValue, privacy: .public)")
+        guard !switchingCamera else { return }
+        if let job = webcamJob {
+            guard let webcam, webcam.camera != camera, webcam.canSwitch else { return }
+            switchCamera(of: job.streamer, to: camera) { [weak self] in
+                guard let self, let job = self.webcamJob, job.streamer === $0 else { return }
+                self.webcam?.camera = camera
+                Task { try? await job.session.send(CameraChangedMessage(stream: job.stream, camera: camera.rawValue)) }
+            }
+        } else if let streamer = previewStreamer, let preview = cameraPreview {
+            guard preview.camera != camera, preview.canSwitch else { return }
+            switchCamera(of: streamer, to: camera) { [weak self] in
+                guard let self, self.previewStreamer === $0 else { return }
+                self.cameraPreview?.camera = camera
+            }
+        } else {
+            setDefaultCamera(camera)
+        }
+    }
+
+    private func switchCamera(of streamer: CameraStreamer, to camera: CameraStreamRequest.Camera,
+                              then switched: @escaping @MainActor (CameraStreamer) -> Void) {
+        switchingCamera = true
+        Task {
+            do {
+                try await onCameraQueue { try streamer.switchCamera(to: camera) }
+                switchingCamera = false
+                setDefaultCamera(camera)
+                switched(streamer)
+            } catch {
+                switchingCamera = false
+                log.error("Switching cameras failed: \(String(describing: error), privacy: .public)")
+            }
+        }
+    }
+
+    private func setDefaultCamera(_ camera: CameraStreamRequest.Camera) {
+        webcamCamera = camera
+        UserDefaults.standard.set(camera.rawValue, forKey: "webcamCamera")
+    }
+
+    /// Starts the preview if its screen is open and the camera is free.
+    private func startPreviewIfWanted() {
+        guard previewShown, previewStreamer == nil, webcamJob == nil, !webcamStarting, !capturing, !scannerActive,
+              UIApplication.shared.applicationState == .active
+        else { return }
+        guard CameraService.isAvailable else {
+            if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .video) { granted in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if granted { self.startPreviewIfWanted() } else { self.previewProblem = Self.noPermission }
+                    }
+                }
+            } else {
+                previewProblem = Self.noPermission
+            }
+            return
+        }
+        let request = CameraStreamRequest(camera: webcamCamera, maxSize: .p540, fps: 30)
+        let streamer = CameraStreamer(request: request, encodes: false, orientation: currentVideoOrientation(),
+                                      sink: previewSink)
+        streamer.onStop = { [weak self] reason in
+            Task { @MainActor in self?.previewStoppedOnItsOwn(streamer, reason: reason) }
+        }
+        previewStreamer = streamer
+        previewProblem = nil
+        watchOrientation()
+        cameraQueue.async { [weak self] in
+            let started = Result { try streamer.start() }
+            let canSwitch = streamer.canSwitch
+            Task { @MainActor in
+                guard let self, self.previewStreamer === streamer else { return }
+                switch started {
+                case .success:
+                    self.cameraPreview = CameraPreviewInfo(camera: request.camera, canSwitch: canSwitch)
+                case let .failure(error):
+                    self.log.error("Preview did not start: \(String(describing: error), privacy: .public)")
+                    self.previewStreamer = nil
+                    self.previewProblem = "The camera did not start."
+                    self.stopWatchingOrientationIfIdle()
+                }
+            }
+        }
+    }
+
+    private static let noPermission = "PhoneKey may not use the camera. Allow it in Settings → PhoneKey."
+
+    private func previewStoppedOnItsOwn(_ streamer: CameraStreamer, reason: CameraStoppedMessage.Reason) {
+        guard previewStreamer === streamer else { return }
+        previewStreamer = nil
+        cameraPreview = nil
+        stopWatchingOrientationIfIdle()
+        previewProblem = Self.stopText(reason)
+    }
+
+    private static func stopText(_ reason: CameraStoppedMessage.Reason) -> String {
+        switch reason {
+        case .thermal: return "The camera stopped: the iPhone is too hot."
+        case .interrupted: return "iOS took the camera away, for example for a call."
+        default: return "The camera stopped."
+        }
+    }
+
+    /// Lets go of the preview's camera, for a stream or for good.
+    private func takePreviewStreamer() -> CameraStreamer? {
+        guard let streamer = previewStreamer else { return nil }
+        previewStreamer = nil
+        cameraPreview = nil
+        streamer.onStop = nil
+        return streamer
+    }
+
+    private func stopPreview() {
+        guard let streamer = takePreviewStreamer() else { return }
+        cameraQueue.async { streamer.stop() }
+        stopWatchingOrientationIfIdle()
     }
 
     /// The way the phone stands: the device's orientation, else the UI's (the
@@ -430,20 +623,56 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// While the camera runs (stream or preview), the picture follows the way
+    /// the phone stands.
     private func watchOrientation() {
         guard orientationObserver == nil else { return }
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+        lastPortrait = scene?.interfaceOrientation == .portraitUpsideDown ? .portraitUpsideDown : .portrait
+        previewQuarterTurns = quarterTurns(for: currentVideoOrientation())
         orientationObserver = NotificationCenter.default.addObserver(
             forName: UIDevice.orientationDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, let job = self.webcamJob else { return }
-                switch UIDevice.current.orientation {
-                case .faceUp, .faceDown, .unknown: return // lying flat keeps the last
-                default: job.streamer.setOrientation(self.currentVideoOrientation())
-                }
+            Task { @MainActor in self?.orientationChanged() }
+        }
+    }
+
+    private func stopWatchingOrientationIfIdle() {
+        guard webcamJob == nil, previewStreamer == nil, !webcamStarting, let observer = orientationObserver else { return }
+        NotificationCenter.default.removeObserver(observer)
+        orientationObserver = nil
+        UIDevice.current.endGeneratingDeviceOrientationNotifications()
+    }
+
+    private func orientationChanged() {
+        switch UIDevice.current.orientation {
+        case .faceUp, .faceDown, .unknown: return // lying flat keeps the last
+        default: break
+        }
+        let orientation = currentVideoOrientation()
+        webcamJob?.streamer.setOrientation(orientation)
+        previewStreamer?.setOrientation(orientation)
+        previewQuarterTurns = quarterTurns(for: orientation)
+    }
+
+    /// Turns that show a picture upright for the phone standing `orientation`
+    /// upright on the screen. Counter-clockwise quarter turns of the phone
+    /// from portrait: landscape right 1, upside down 2, landscape left 3.
+    private func quarterTurns(for orientation: AVCaptureVideoOrientation) -> Int {
+        func turns(_ orientation: AVCaptureVideoOrientation) -> Int {
+            switch orientation {
+            case .landscapeRight: return 1
+            case .portraitUpsideDown: return 2
+            case .landscapeLeft: return 3
+            default: return 0
             }
         }
+        if orientation == .portrait || orientation == .portraitUpsideDown {
+            lastPortrait = orientation
+            return 0
+        }
+        return (turns(orientation) - turns(lastPortrait) + 4) % 4
     }
 
     private func wink() {
@@ -484,7 +713,7 @@ final class AppModel: ObservableObject {
             guard CameraService.isAvailable else {
                 throw ErrorMessage(id: id, code: .cameraUnavailable, message: "No camera or no camera permission.")
             }
-            guard !capturing, !scannerActive, webcamJob == nil, !webcamStarting else {
+            guard !capturing, !scannerActive, webcamJob == nil, !webcamStarting, previewStreamer == nil else {
                 throw ErrorMessage(id: id, code: .busy, message: "The camera is in use.")
             }
             capturing = true
@@ -497,9 +726,15 @@ final class AppModel: ObservableObject {
         do {
             result = try await camera.capture(position: position, upsideDown: upsideDown,
                                               maxDimension: maxDimension, quality: quality)
-            await MainActor.run { capturing = false }
+            await MainActor.run {
+                capturing = false
+                startPreviewIfWanted()
+            }
         } catch {
-            await MainActor.run { capturing = false }
+            await MainActor.run {
+                capturing = false
+                startPreviewIfWanted()
+            }
             if case CameraService.CaptureError.busy = error {
                 throw ErrorMessage(id: id, code: .busy, message: "The camera is in use.")
             }

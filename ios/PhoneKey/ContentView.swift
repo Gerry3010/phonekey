@@ -5,25 +5,29 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            Group {
-                if model.deskMode {
-                    DeskView(hosts: model.hosts, server: model.server)
-                } else {
-                    MainView(hosts: model.hosts, server: model.server)
+            // The notice takes its own room above the screen, so it hides
+            // nothing (not the back button either); FIDO prompts appear above
+            // it as usual (§5). Not animated: the navigation bar does not
+            // follow the status bar when its frame moves in an animation.
+            VStack(spacing: 0) {
+                if let webcam = model.webcam {
+                    WebcamNotice(webcam: webcam, model: model)
+                }
+                Group {
+                    if model.deskMode {
+                        DeskView(hosts: model.hosts, server: model.server)
+                    } else {
+                        MainView(hosts: model.hosts, server: model.server)
+                    }
                 }
             }
+            .background((model.deskMode ? Color.black : Color(.systemGroupedBackground)).ignoresSafeArea())
             if model.winking {
                 Color.white.opacity(0.9).ignoresSafeArea().transition(.opacity)
-            }
-            if let webcam = model.webcam {
-                // Below FIDO prompts, which appear above it as usual (§5).
-                WebcamNotice(webcam: webcam) { model.stopWebcam(.stoppedOnPhone) }
-                    .transition(.move(edge: .top).combined(with: .opacity))
             }
             FIDOPromptOverlay(prompts: model.fidoPrompts)
         }
         .animation(.easeInOut(duration: 0.25), value: model.winking)
-        .animation(.easeInOut(duration: 0.25), value: model.webcam)
         .sheet(isPresented: $model.showPairing, onDismiss: { model.proposedInvite = nil }) {
             PairingView(hosts: model.hosts)
                 .environmentObject(model)
@@ -127,9 +131,19 @@ private struct MainView: View {
 
                 Section {
                     Toggle("Allow webcam", isOn: $model.webcamAllowed)
+                    NavigationLink {
+                        WebcamPreviewView()
+                    } label: {
+                        HStack {
+                            Label("Preview & camera", systemImage: "camera.viewfinder")
+                            Spacer()
+                            Text(model.webcamCamera == .front ? "Front" : "Back")
+                                .foregroundColor(.secondary)
+                        }
+                    }
                 } footer: {
                     Text("Paired computers may use this iPhone as a webcam. While it streams, a notice "
-                        + "names the computer and has a Stop button.")
+                        + "names the computer, shows the picture and has a Stop button.")
                 }
 
                 Section {
@@ -209,36 +223,74 @@ struct ContentView_Previews: PreviewProvider {
     }
 }
 
-/// While the webcam streams: which computer, which camera, and Stop (§5).
+/// While the webcam streams: which computer, which camera, the picture as it
+/// is sent, the camera switch and Stop (§5).
 struct WebcamNotice: View {
     let webcam: AppModel.WebcamStream
-    let stop: () -> Void
+    @ObservedObject var model: AppModel
+    @AppStorage("webcamNoticePreview") private var showPreview = true
 
     var body: some View {
-        VStack {
-            HStack(spacing: 12) {
-                Image(systemName: "video.fill")
-                    .font(.title3)
-                    .foregroundColor(.green)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(webcam.hostName.map { "Webcam on for \($0)" } ?? "Webcam on")
-                        .font(.headline)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                    Text("\(webcam.camera == .front ? "Front" : "Back") camera · \(webcam.size.description) · \(webcam.fps) fps")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-                Spacer(minLength: 8)
-                Button("Stop", role: .destructive, action: stop)
-                    .buttonStyle(.bordered)
+        VStack(spacing: 10) {
+            header
+            // The preview screen shows the picture already.
+            if showPreview, !model.previewShown {
+                CameraPreview(sink: model.previewSink, quarterTurns: model.previewQuarterTurns)
+                    .aspectRatio(CameraPreview.aspectRatio(quarterTurns: model.previewQuarterTurns),
+                                 contentMode: .fit)
+                    .frame(maxWidth: .infinity, maxHeight: model.previewQuarterTurns % 2 == 0 ? 200 : 240)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
             }
-            .padding(14)
-            .background(RoundedRectangle(cornerRadius: 16).fill(Color(.secondarySystemBackground)))
-            .shadow(color: .black.opacity(0.25), radius: 8, y: 2)
-            .padding(.horizontal, 12)
-            Spacer()
+            controls
         }
-        .padding(.top, 8)
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color(.secondarySystemBackground)))
+        .shadow(color: .black.opacity(0.2), radius: 6, y: 2)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "video.fill")
+                .font(.title3)
+                .foregroundColor(.green)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(webcam.hostName.map { "Webcam on for \($0)" } ?? "Webcam on")
+                    .font(.headline)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Text("\(webcam.camera == .front ? "Front" : "Back") camera · \(webcam.size.description) · \(webcam.fps) fps")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            Spacer(minLength: 8)
+            Button("Stop", role: .destructive) { model.stopWebcam(.stoppedOnPhone) }
+                .buttonStyle(.bordered)
+        }
+    }
+
+    private var controls: some View {
+        HStack {
+            if !model.previewShown {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { showPreview.toggle() }
+                } label: {
+                    Label(showPreview ? "Hide picture" : "Show picture",
+                          systemImage: showPreview ? "chevron.up" : "chevron.down")
+                }
+            }
+            Spacer()
+            if webcam.canSwitch {
+                Button {
+                    model.selectCamera(webcam.camera == .front ? .back : .front)
+                } label: {
+                    Label(webcam.camera == .front ? "Use back camera" : "Use front camera",
+                          systemImage: "arrow.triangle.2.circlepath.camera")
+                }
+                .disabled(model.switchingCamera)
+            }
+        }
+        .font(.footnote)
     }
 }

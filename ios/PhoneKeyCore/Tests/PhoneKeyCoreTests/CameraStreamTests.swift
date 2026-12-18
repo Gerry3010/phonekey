@@ -26,6 +26,11 @@ final class CameraStreamTests: XCTestCase {
         XCTAssertEqual(plain, CameraStreamRequest(camera: .front, maxSize: .p720, fps: 30))
         let full = try CameraStreamRequest(try request(#"{"t":"camera.start","id":1,"camera":"back","quality":"1080p","fps":15}"#))
         XCTAssertEqual(full, CameraStreamRequest(camera: .back, maxSize: .p1080, fps: 15))
+        // Without camera: the one picked in the app; a named one wins.
+        let picked = try CameraStreamRequest(try request(#"{"t":"camera.start","id":1}"#), defaultCamera: .back)
+        XCTAssertEqual(picked.camera, .back)
+        let named = try CameraStreamRequest(try request(#"{"t":"camera.start","id":1,"camera":"front"}"#), defaultCamera: .back)
+        XCTAssertEqual(named.camera, .front)
         for bad in [#""camera":"side""#, #""quality":"4k""#, #""quality":0.5"#, #""fps":14"#, #""fps":31"#] {
             XCTAssertThrowsError(try CameraStreamRequest(try request(#"{"t":"camera.start","id":9,"# + bad + "}"))) { error in
                 XCTAssertEqual((error as? ErrorMessage)?.code, .unsupported, bad)
@@ -48,6 +53,8 @@ final class CameraStreamTests: XCTestCase {
         XCTAssertEqual(CameraStreamRequest.bitrate(for: .p1080, fps: 30), 8_000_000)
         XCTAssertEqual(CameraStreamRequest.bitrate(for: .p720, fps: 15), 2_500_000)
         XCTAssertEqual(CameraStreamRequest.bitrate(for: .p1080, fps: 15), 5_000_000)
+        // The cap is the average, in bytes per second.
+        XCTAssertEqual(CameraStreamRequest.dataRateLimit(forBitrate: 8_000_000), 1_000_000)
     }
 
     func testMessages() throws {
@@ -58,6 +65,11 @@ final class CameraStreamTests: XCTestCase {
                        ["t": "camera.started", "id": 5, "stream": 2, "codec": "h264", "width": 1280,
                         "height": 720, "fps": 30, "camera": "front"])
         XCTAssertEqual(try json(CameraChangedMessage(stream: 2, fps: 15)), ["t": "camera.changed", "stream": 2, "fps": 15])
+        // Only what changed.
+        XCTAssertEqual(try json(CameraChangedMessage(stream: 2, camera: "back")),
+                       ["t": "camera.changed", "stream": 2, "camera": "back"])
+        XCTAssertEqual(try json(CameraChangedMessage(stream: 2, fps: 30, camera: "front")),
+                       ["t": "camera.changed", "stream": 2, "fps": 30, "camera": "front"])
         XCTAssertEqual(try json(CameraStoppedMessage(id: nil, stream: 2, reason: .stoppedOnPhone)),
                        ["t": "camera.stopped", "stream": 2, "reason": "stopped_on_phone"])
         let camera = try json(StatusMessage.Camera(enabled: false, available: true, streamEnabled: true, streaming: false))

@@ -11,6 +11,10 @@ import VideoToolbox
 /// which the sender drains. The Simulator has no camera; it encodes a moving
 /// test pattern instead.
 ///
+/// Every picture also goes to the preview (`sink`), so it shows exactly what
+/// is sent. Without `encodes` it is only the preview: same picture, no
+/// encoder, nothing sent (§5 "Preview").
+///
 /// All mutable state lives on `work`; the encoder's output handler only
 /// touches `frames` and the keyframe flag.
 final class CameraStreamer: NSObject, @unchecked Sendable {
@@ -20,9 +24,19 @@ final class CameraStreamer: NSObject, @unchecked Sendable {
         case encoder(OSStatus)
     }
 
+    enum SwitchError: Error {
+        /// The other camera cannot deliver this size and frame rate.
+        case cannotDeliver
+        case stopped
+    }
+
     let request: CameraStreamRequest
+    let encodes: Bool
     /// Chosen at the start; never changes while the stream runs.
     private(set) var size = VideoSize.p720
+    /// Whether the other camera delivers the same size and frame rate, so the
+    /// phone may offer the switch (§5 "Switching cameras"). Set by `start`.
+    private(set) var canSwitch = false
     /// The current frame rate (lower under heat).
     var fps: Int { work.sync { governor.fps } }
     let frames = FrameQueue()
@@ -35,10 +49,17 @@ final class CameraStreamer: NSObject, @unchecked Sendable {
     private let work = DispatchQueue(label: "net.geraldhofbauer.phonekey.webcam", qos: .userInitiated)
     private let log = Logger(subsystem: "net.geraldhofbauer.phonekey", category: "webcam")
     private let ciContext = CIContext(options: [.workingColorSpace: NSNull(), .cacheIntermediates: false])
+    private let sink: PreviewSink?
+    private var camera: CameraStreamRequest.Camera
     private var session: AVCaptureSession?
     private var device: AVCaptureDevice?
+    private var input: AVCaptureDeviceInput?
+    private var output: AVCaptureVideoDataOutput?
     private var connection: AVCaptureConnection?
     private var compression: VTCompressionSession?
+    /// Pictures for the preview when nothing is encoded.
+    private var ownPool: CVPixelBufferPool?
+    private var lastTime: CMTime?
     private var governor: FrameRateGovernor
     private var heatTimer: DispatchSourceTimer?
     private var patternTimer: DispatchSourceTimer?
@@ -57,8 +78,13 @@ final class CameraStreamer: NSObject, @unchecked Sendable {
         return ended
     }
 
-    init(request: CameraStreamRequest, orientation: AVCaptureVideoOrientation) {
+    /// `encodes`: false for the preview without a stream.
+    init(request: CameraStreamRequest, encodes: Bool = true, orientation: AVCaptureVideoOrientation,
+         sink: PreviewSink? = nil) {
         self.request = request
+        self.encodes = encodes
+        self.sink = sink
+        camera = request.camera
         self.orientation = orientation
         governor = FrameRateGovernor(requested: request.fps, level: Self.heatLevel(pressure: nil), now: Date())
         super.init()
@@ -72,13 +98,16 @@ final class CameraStreamer: NSObject, @unchecked Sendable {
         try work.sync {
             #if targetEnvironment(simulator)
             size = VideoSize.best(upTo: request.maxSize, availableWidth: request.maxSize.width) ?? .p540
-            try makeEncoder()
+            try makePictures()
+            canSwitch = true
             startPattern()
             #else
             try startCapture()
+            canSwitch = otherCameraFits()
             #endif
             startHeatWatch()
-            log.notice("webcam started: \(self.size.description, privacy: .public) at \(self.governor.fps) fps")
+            let what = encodes ? "webcam" : "preview"
+            log.notice("\(what, privacy: .public) started: \(self.size.description, privacy: .public) at \(self.governor.fps) fps")
         }
     }
 
@@ -91,6 +120,23 @@ final class CameraStreamer: NSObject, @unchecked Sendable {
     /// camera.keyframe: the next frame is a keyframe.
     func requestKeyframe() {
         keyframeFlag.set(true)
+    }
+
+    /// The user switched cameras on the phone: width, height and frame rate
+    /// stay, and the first frame from the other camera is a keyframe (§5
+    /// "Switching cameras"). Blocks; call off the main thread.
+    func switchCamera(to camera: CameraStreamRequest.Camera) throws {
+        try work.sync {
+            guard !stopped else { throw SwitchError.stopped }
+            guard camera != self.camera else { return }
+            #if targetEnvironment(simulator)
+            self.camera = camera
+            #else
+            try swapInput(to: camera)
+            #endif
+            keyframeFlag.set(true)
+            log.notice("switched to the \(camera.rawValue, privacy: .public) camera")
+        }
     }
 
     /// The phone was turned: the picture stays upright, the size stays.
@@ -106,9 +152,12 @@ final class CameraStreamer: NSObject, @unchecked Sendable {
 
     // MARK: Capture
 
+    private static func device(for camera: CameraStreamRequest.Camera) -> AVCaptureDevice? {
+        AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: camera == .front ? .front : .back)
+    }
+
     private func startCapture() throws {
-        let position: AVCaptureDevice.Position = request.camera == .front ? .front : .back
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position),
+        guard let device = Self.device(for: camera),
               let input = try? AVCaptureDeviceInput(device: device)
         else { throw StartError.unavailable }
         guard let (format, size) = Self.chooseFormat(device.formats, request: request) else {
@@ -147,18 +196,11 @@ final class CameraStreamer: NSObject, @unchecked Sendable {
             session.commitConfiguration()
             throw StartError.unavailable
         }
-        if let connection = output.connection(with: .video) {
-            // Upright from AVFoundation; the front camera stays unmirrored (§5).
-            if connection.isVideoOrientationSupported { connection.videoOrientation = orientation }
-            if connection.isVideoMirroringSupported {
-                connection.automaticallyAdjustsVideoMirroring = false
-                connection.isVideoMirrored = false
-            }
-            self.connection = connection
-        }
+        connection = output.connection(with: .video)
+        configureConnection()
         session.commitConfiguration()
 
-        try makeEncoder()
+        try makePictures()
         observe(session)
         session.startRunning()
         guard session.isRunning else {
@@ -166,6 +208,67 @@ final class CameraStreamer: NSObject, @unchecked Sendable {
             throw StartError.unavailable
         }
         self.session = session
+        self.input = input
+        self.output = output
+    }
+
+    /// Upright from AVFoundation; the front camera stays unmirrored (§5).
+    private func configureConnection() {
+        guard let connection else { return }
+        if connection.isVideoOrientationSupported { connection.videoOrientation = orientation }
+        if connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = false
+        }
+    }
+
+    /// The other camera delivers this size at the requested frame rate.
+    private func otherCameraFits() -> Bool {
+        let other: CameraStreamRequest.Camera = camera == .front ? .back : .front
+        guard let device = Self.device(for: other),
+              let (_, size) = Self.chooseFormat(device.formats, request: CameraStreamRequest(
+                  camera: other, maxSize: self.size, fps: request.fps))
+        else { return false }
+        return size == self.size
+    }
+
+    /// Swaps the camera inside the running session; `work` only. On failure
+    /// the old camera keeps running.
+    private func swapInput(to camera: CameraStreamRequest.Camera) throws {
+        guard let session, let output, let oldInput = input,
+              let device = Self.device(for: camera),
+              let newInput = try? AVCaptureDeviceInput(device: device),
+              let (format, size) = Self.chooseFormat(device.formats, request: CameraStreamRequest(
+                  camera: camera, maxSize: self.size, fps: request.fps)),
+              size == self.size
+        else { throw SwitchError.cannotDeliver }
+        session.beginConfiguration()
+        session.removeInput(oldInput)
+        guard session.canAddInput(newInput) else {
+            session.addInput(oldInput)
+            session.commitConfiguration()
+            throw SwitchError.cannotDeliver
+        }
+        session.addInput(newInput)
+        do {
+            try device.lockForConfiguration()
+            device.activeFormat = format
+            Self.setFrameRate(governor.fps, on: device)
+            device.unlockForConfiguration()
+        } catch {
+            session.removeInput(newInput)
+            session.addInput(oldInput)
+            session.commitConfiguration()
+            throw SwitchError.cannotDeliver
+        }
+        // A new input means a new connection.
+        connection = output.connection(with: .video)
+        configureConnection()
+        session.commitConfiguration()
+        input = newInput
+        self.device = device
+        self.camera = camera
+        observePressure()
     }
 
     /// The smallest format whose short side covers the width (in portrait the
@@ -220,6 +323,24 @@ final class CameraStreamer: NSObject, @unchecked Sendable {
 
     // MARK: Encoder
 
+    /// The encoder, or for the preview alone just a pool to render into.
+    private func makePictures() throws {
+        if encodes {
+            try makeEncoder()
+            return
+        }
+        let attributes: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferWidthKey as String: size.width,
+            kCVPixelBufferHeightKey as String: size.height,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+        ]
+        var pool: CVPixelBufferPool?
+        let status = CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &pool)
+        guard status == kCVReturnSuccess, let pool else { throw StartError.encoder(status) }
+        ownPool = pool
+    }
+
     private func makeEncoder() throws {
         var session: VTCompressionSession?
         let attributes: [String: Any] = [
@@ -253,17 +374,24 @@ final class CameraStreamer: NSObject, @unchecked Sendable {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (fps * 2) as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 2 as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
-        // Caps keyframe bursts at 1.5× the average over one second.
-        let limits = [bitrate * 3 / 16, 1] as CFArray // bytes per second, seconds
+        // A hard cap at the average over one second; keyframes fit within it.
+        let limits = [CameraStreamRequest.dataRateLimit(forBitrate: bitrate), 1] as CFArray // bytes, seconds
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits)
     }
 
-    /// Scales `image` into a buffer of the encoder's pool and encodes it.
+    /// Scales `image` into a buffer of the encoder's pool, shows it in the
+    /// preview and encodes it.
     private func encode(_ image: CIImage, time: CMTime) {
-        guard !stopped, let session = compression, let pool = VTCompressionSessionGetPixelBufferPool(session) else { return }
+        guard !stopped else { return }
+        // Capture times keep rising, also across a camera switch (§5).
+        if let lastTime, CMTimeCompare(time, lastTime) <= 0 { return }
+        guard let pool = compression.flatMap(VTCompressionSessionGetPixelBufferPool) ?? ownPool else { return }
         var buffer: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess, let buffer else { return }
         render(image, into: buffer)
+        lastTime = time
+        sink?.show(buffer, time: time)
+        guard let session = compression else { return }
         let properties: CFDictionary? = keyframeFlag.take()
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary : nil
         let duration = CMTime(value: 1, timescale: CMTimeScale(governor.fps))
@@ -347,12 +475,14 @@ final class CameraStreamer: NSObject, @unchecked Sendable {
         return max(thermal, camera)
     }
 
-    private func startHeatWatch() {
-        if let device {
-            pressureObservation = device.observe(\.systemPressureState, options: [.new]) { [weak self] _, _ in
-                self?.work.async { self?.checkHeat() }
-            }
+    private func observePressure() {
+        pressureObservation = device?.observe(\.systemPressureState, options: [.new]) { [weak self] _, _ in
+            self?.work.async { self?.checkHeat() }
         }
+    }
+
+    private func startHeatWatch() {
+        observePressure()
         observers.append(NotificationCenter.default.addObserver(
             forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: nil
         ) { [weak self] _ in
@@ -429,16 +559,21 @@ final class CameraStreamer: NSObject, @unchecked Sendable {
         session?.stopRunning()
         session = nil
         connection = nil
+        input = nil
+        output = nil
         device = nil
         if let compression {
             VTCompressionSessionInvalidate(compression)
         }
         compression = nil
+        ownPool = nil
+        sink?.clear()
     }
 
     // MARK: Simulator test pattern
 
     /// A moving checkerboard with a sweeping bar, so the stream visibly moves.
+    /// Blue for the front camera, green for the back one.
     private func startPattern() {
         #if targetEnvironment(simulator)
         let timer = DispatchSource.makeTimerSource(queue: work)
@@ -466,7 +601,8 @@ final class CameraStreamer: NSObject, @unchecked Sendable {
         let w = CGFloat(size.width), h = CGFloat(size.height)
         let checker = CIFilter(name: "CICheckerboardGenerator", parameters: [
             "inputCenter": CIVector(x: CGFloat(t * 120).truncatingRemainder(dividingBy: 160), y: 0),
-            "inputColor0": CIColor(red: 0.15, green: 0.35, blue: 0.75),
+            "inputColor0": camera == .front ? CIColor(red: 0.15, green: 0.35, blue: 0.75)
+                : CIColor(red: 0.1, green: 0.55, blue: 0.25),
             "inputColor1": CIColor(red: 0.9, green: 0.9, blue: 0.9),
             "inputWidth": 80,
         ])!.outputImage!

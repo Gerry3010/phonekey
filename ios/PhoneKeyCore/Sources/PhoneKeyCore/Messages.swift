@@ -245,15 +245,18 @@ public struct CameraStartedMessage: Encodable, Equatable {
     }
 }
 
-/// The frame rate changed (heat); width and height never do.
+/// The frame rate changed (heat), or the user switched cameras on the phone.
+/// Carries only what changed; width and height never do.
 public struct CameraChangedMessage: Encodable, Equatable {
     public var t = "camera.changed"
     public var stream: UInt32
-    public var fps: Int
+    public var fps: Int?
+    public var camera: String?
 
-    public init(stream: UInt32, fps: Int) {
+    public init(stream: UInt32, fps: Int? = nil, camera: String? = nil) {
         self.stream = stream
         self.fps = fps
+        self.camera = camera
     }
 }
 
