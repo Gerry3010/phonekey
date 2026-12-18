@@ -51,6 +51,26 @@ private struct MainView: View {
                     }
                 }
 
+                // Desk mode is how the phone is meant to sit on the desk, so it
+                // comes first and big (also in the navigation bar).
+                Section {
+                    Button {
+                        model.deskMode = true
+                    } label: {
+                        Label("Start desk mode", systemImage: "moon.fill")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                } footer: {
+                    Text("Keeps the screen on at the lowest brightness so PhoneKey stays reachable. "
+                        + "Turn on Guided Access (triple-click the Home button) so it stays in front. "
+                        + (UIAccessibility.isGuidedAccessEnabled ? "Guided Access is on." : "Guided Access is off."))
+                }
+
                 Section {
                     ForEach(hosts.hosts) { host in
                         VStack(alignment: .leading, spacing: 2) {
@@ -107,18 +127,6 @@ private struct MainView: View {
                 }
 
                 Section {
-                    Button {
-                        model.deskMode = true
-                    } label: {
-                        Label("Start desk mode", systemImage: "moon")
-                    }
-                } footer: {
-                    Text("Keeps the screen on at the lowest brightness so PhoneKey stays reachable. "
-                        + "Turn on Guided Access (triple-click the Home button) so it stays in front. "
-                        + (UIAccessibility.isGuidedAccessEnabled ? "Guided Access is on." : "Guided Access is off."))
-                }
-
-                Section {
                 } footer: {
                     Text("PhoneKey \(AppInfo.current.versionDescription) · iOS \(UIDevice.current.systemVersion)")
                         .frame(maxWidth: .infinity)
@@ -126,6 +134,16 @@ private struct MainView: View {
             }
             .listStyle(.insetGrouped)
             .navigationTitle("PhoneKey")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        model.deskMode = true
+                    } label: {
+                        Image(systemName: "moon.fill")
+                    }
+                    .accessibilityLabel("Start desk mode")
+                }
+            }
         }
         .navigationViewStyle(.stack)
     }
