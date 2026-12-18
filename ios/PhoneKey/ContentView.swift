@@ -87,6 +87,11 @@ private struct MainView: View {
                     } label: {
                         Label("Security key PIN", systemImage: "number")
                     }
+                    NavigationLink {
+                        PasskeyMoveView(store: model.credentials)
+                    } label: {
+                        Label("Move to Passbubble", systemImage: "square.and.arrow.up")
+                    }
                 } footer: {
                     Text("Keys live in the Secure Enclave of this iPhone and are not synced or backed up. "
                         + "Keep a second way to sign in for every account.")

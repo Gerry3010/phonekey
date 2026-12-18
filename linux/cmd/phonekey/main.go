@@ -36,6 +36,8 @@ Usage:
   phonekey fido selftest           register and use a test passkey, verify on this side
   phonekey camera run              be a webcam (v4l2loopback) while the phone is connected (Linux);
                                    -device /dev/video10 -camera front|back -quality 720p|1080p -fps 30
+  phonekey passkeys export         exportable passkeys as a Bitwarden file, e.g.
+                                   phonekey passkeys export | pwmgr import --format bitwarden /dev/stdin
   phonekey version
 
 Connection flags (all commands that talk to the phone):
@@ -72,6 +74,8 @@ func main() {
 		err = photo(ctx, args)
 	case "fido":
 		err = fido(ctx, args)
+	case "passkeys":
+		err = passkeysCmd(ctx, args)
 	case "camera":
 		err = cameraCmd(ctx, args)
 	case "version", "-version", "--version":

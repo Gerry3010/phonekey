@@ -315,6 +315,62 @@ type Photo struct {
 }
 
 // Photo takes a picture and returns the verified JPEG.
+// PasskeyExport is a passkeys.export answer: a Bitwarden JSON file with the
+// private keys of the passkeys the user picked on the phone (§5).
+type PasskeyExport struct {
+	Count int
+	Data  []byte
+}
+
+// ExportPasskeys asks the phone for its exportable passkeys. The phone shows
+// a card and waits for Touch ID, so ctx should allow a minute or more.
+func (s *Session) ExportPasskeys(ctx context.Context) (*PasskeyExport, error) {
+	id, err := s.send(ctx, proto.Request{T: "passkeys.export", Format: "bitwarden"})
+	if err != nil {
+		return nil, err
+	}
+	m, err := s.await(id)
+	if err != nil {
+		return nil, err
+	}
+	if m.Type != "passkeys.export.begin" {
+		return nil, fmt.Errorf("unexpected %q", m.Type)
+	}
+	var begin proto.PasskeysExportBegin
+	if err := json.Unmarshal(m.JSON, &begin); err != nil {
+		return nil, err
+	}
+	if begin.Size < 0 || begin.Size > 16<<20 {
+		return nil, fmt.Errorf("implausible export size %d", begin.Size)
+	}
+	data := make([]byte, 0, begin.Size)
+	for {
+		m, err := s.conn.Read()
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case m.Kind == proto.KindChunk && m.Stream == begin.Stream:
+			if len(data)+len(m.Data) > begin.Size {
+				return nil, errors.New("export larger than announced")
+			}
+			data = append(data, m.Data...)
+		case m.Kind == proto.KindJSON && m.ID != nil && *m.ID == id && m.Type == "error":
+			return nil, remoteError(m)
+		case m.Kind == proto.KindJSON && m.ID != nil && *m.ID == id && m.Type == "passkeys.export.end":
+			var end proto.PasskeysExportEnd
+			if err := json.Unmarshal(m.JSON, &end); err != nil {
+				return nil, err
+			}
+			sum := sha256.Sum256(data)
+			if len(data) != begin.Size || end.SHA256 != hex.EncodeToString(sum[:]) {
+				return nil, errors.New("export corrupted in transfer (size or SHA-256 mismatch)")
+			}
+			return &PasskeyExport{Count: begin.Count, Data: data}, nil
+		}
+	}
+}
+
 func (s *Session) Photo(ctx context.Context, o PhotoOptions) (*Photo, error) {
 	req := proto.Request{T: "photo.capture", Camera: o.Camera}
 	if o.MaxDimension >= 0 {

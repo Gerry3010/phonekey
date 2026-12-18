@@ -25,6 +25,8 @@ final class FIDOPrompts: ObservableObject {
         case deletion(StoredCredential)
         /// A PIN request (3c): set, change, or a token against the PIN.
         case pin(PinPrompt)
+        /// passkeys.export: which exportable passkeys go to the computer.
+        case export([StoredCredential])
     }
 
     /// How a prompt ended. `authorization` is a token's Touch ID that may
@@ -34,6 +36,8 @@ final class FIDOPrompts: ObservableObject {
         var credential: StoredCredential?
         var authorization: LAContext?
         var blocked = false
+        /// The export card: the passkeys picked.
+        var exported: [StoredCredential] = []
     }
 
     struct Active: Identifiable {
@@ -54,6 +58,8 @@ final class FIDOPrompts: ObservableObject {
     @Published private(set) var chosen: StoredCredential?
     /// The sign-in card lists all accounts ("Other account").
     @Published private(set) var pickingAccount = false
+    /// The export card: the passkeys picked (all at first).
+    @Published var exportSelection = Set<Data>()
     /// "Signed in as …" for a moment after a request succeeded.
     @Published private(set) var confirmation: String?
     /// Asked with the confirmation: suggest the account just used from now on?
@@ -115,6 +121,13 @@ final class FIDOPrompts: ObservableObject {
         case let .token(prompt):
             reason = Self.tokenPurpose(prompt)
             signs = prompt.signs
+        case let .export(credentials):
+            let count = credentials.filter { exportSelection.contains($0.id) }.count
+            guard count > 0 else { return }
+            reason = count == 1 ? "Export 1 passkey" : "Export \(count) passkeys"
+            // The Touch ID unwraps the keys with the wrap key, which has the
+            // passkeys' rule (§10).
+            signs = true
         case let .pin(prompt):
             reason = Self.pinPurpose(prompt)
             // The stored PIN hash is encrypted to a Secure Enclave key with the
@@ -324,6 +337,11 @@ final class FIDOPrompts: ObservableObject {
         case let .deletion(credential):
             approvedSummary = "Deleted \(credential.accountLabel) from \(credential.rpId)"
             finish(.approved, nil)
+        case let .export(credentials):
+            let picked = credentials.filter { exportSelection.contains($0.id) }
+            approvedSummary = picked.count == 1 ? "1 passkey exported" : "\(picked.count) passkeys exported"
+            authContext = nil
+            finish(.approved, nil, authorization: context, exported: picked)
         case let .pin(prompt):
             // The authenticator decides what the Touch ID is still needed for.
             authContext = nil
@@ -414,6 +432,9 @@ final class FIDOPrompts: ObservableObject {
             chosen = prompt.candidates.orderedForSuggestion().first
             preselectedId = chosen?.id
         }
+        if case let .export(credentials) = kind {
+            exportSelection = Set(credentials.map(\.id))
+        }
         active = Active(id: id, kind: kind, hostName: hostName, deadline: Date().addingTimeInterval(Self.timeout))
         onActiveChange?(true)
         UINotificationFeedbackGenerator().notificationOccurred(.warning)
@@ -435,7 +456,8 @@ final class FIDOPrompts: ObservableObject {
     }
 
     private func finish(_ decision: UserDecision, _ credential: StoredCredential?,
-                        authorization: LAContext? = nil, blocked: Bool = false) {
+                        authorization: LAContext? = nil, blocked: Bool = false,
+                        exported: [StoredCredential] = []) {
         timeoutTask?.cancel()
         timeoutTask = nil
         authContext?.invalidate()
@@ -446,8 +468,10 @@ final class FIDOPrompts: ObservableObject {
         pickingAccount = false
         active = nil
         onActiveChange?(false)
+        exportSelection = []
         continuation?.resume(returning: Outcome(decision: decision, credential: credential,
-                                                authorization: authorization, blocked: blocked))
+                                                authorization: authorization, blocked: blocked,
+                                                exported: exported))
         continuation = nil
     }
 }
@@ -497,6 +521,16 @@ extension FIDOPrompts: AuthenticatorUI {
         case .timedOut: return .timedOut
         }
     }
+
+    /// passkeys.export: the user picks passkeys and confirms with Touch ID.
+    /// The caller invalidates the returned Touch ID after the export.
+    nonisolated func confirmExport(_ credentials: [StoredCredential]) async -> (UserDecision, [StoredCredential], LAContext?) {
+        let outcome = await present(.export(credentials))
+        return (outcome.decision, outcome.exported, outcome.authorization)
+    }
+
+    /// No other prompt is up (an export does not wait behind a sign-in).
+    var idle: Bool { active == nil && continuation == nil }
 
     nonisolated func confirmDeletion(_ credential: StoredCredential) async -> UserDecision {
         await present(.deletion(credential)).decision

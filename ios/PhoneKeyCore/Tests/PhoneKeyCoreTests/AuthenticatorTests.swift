@@ -84,6 +84,13 @@ final class SoftwareKeys: CredentialKeys {
         return key.publicKey.x963Representation
     }
 
+    var unwrapCalls = 0
+    func unwrap(id: Data, ciphertext: Data, reason: String, authorization: TouchIDAuthorization?) async throws -> Data {
+        unwrapCalls += 1
+        lastAuthorization = authorization
+        return try await decrypt(id: id, ciphertext: ciphertext, reason: reason, authorization: authorization)
+    }
+
     func deleteKey(id: Data) { keys[id] = nil }
 }
 

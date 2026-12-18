@@ -57,11 +57,17 @@ public struct StoredCredential: Codable, Equatable, Identifiable, Sendable {
     /// `hmac-secret`: the credential's 32-byte random secret, encrypted to its
     /// own key (`CredentialKeys.encrypt`). Absent if the site did not ask.
     public var hmacSecret: Data?
+    /// An exportable passkey (§10): its private key, made in software, encrypted
+    /// to the wrap key (`Authenticator.wrapKeyId`). Absent for Enclave keys.
+    public var sealedKey: Data?
+    /// An exportable passkey's public key (x963); an Enclave key is asked for it.
+    public var publicKey: Data?
 
     public init(id: Data, rpId: String, rpName: String?, userId: Data, userName: String?,
                 userDisplayName: String?, discoverable: Bool, created: Date, signCount: UInt32,
                 credProtect: Int? = nil, lastUsed: Date? = nil, suggested: Bool? = nil,
-                localName: String? = nil, hmacSecret: Data? = nil) {
+                localName: String? = nil, hmacSecret: Data? = nil, sealedKey: Data? = nil,
+                publicKey: Data? = nil) {
         self.id = id
         self.rpId = rpId
         self.rpName = rpName
@@ -76,7 +82,13 @@ public struct StoredCredential: Codable, Equatable, Identifiable, Sendable {
         self.suggested = suggested
         self.localName = localName
         self.hmacSecret = hmacSecret
+        self.sealedKey = sealedKey
+        self.publicKey = publicKey
     }
+
+    /// Its key can be exported (§10, "Exportable passkeys"); else it lives in
+    /// the Secure Enclave and never leaves it.
+    public var exportable: Bool { sealedKey != nil }
 
     /// The best label for the account.
     public var accountLabel: String {
@@ -115,6 +127,10 @@ public protocol CredentialKeys: AnyObject {
     /// sign-in the same Touch ID covers both (docs/protocol.md §10). Called
     /// before `sign` in the same request, so it leaves `authorization` alive.
     func decrypt(id: Data, ciphertext: Data, reason: String, authorization: TouchIDAuthorization?) async throws -> Data
+    /// Decrypts with key `id` for work that follows in software: an exportable
+    /// passkey's signature, or an export. Takes the Touch ID as `sign` does
+    /// (the card's, used up after); an `authorization` passed in stays alive.
+    func unwrap(id: Data, ciphertext: Data, reason: String, authorization: TouchIDAuthorization?) async throws -> Data
     /// The public key (x963) of a stored key, without Touch ID.
     func publicKey(id: Data) throws -> Data
     func deleteKey(id: Data)
@@ -221,13 +237,15 @@ public final class Authenticator {
         case selection = 0x0B
     }
 
-    private let store: CredentialStore
+    let store: CredentialStore
     let keys: CredentialKeys
     let ui: AuthenticatorUI
     let pins: PinStorage
     let pinEpoch = PinEpoch()
     let random: (Int) -> Data
     let now: () -> Date
+    /// The app's setting: new passkeys are exportable (§10, off by default).
+    public var makesExportablePasskeys: () -> Bool = { false }
 
     public init(store: CredentialStore, keys: CredentialKeys, ui: AuthenticatorUI, pins: PinStorage,
                 random: @escaping (Int) -> Data = { n in Data((0..<n).map { _ in UInt8.random(in: 0...255) }) },
@@ -369,9 +387,17 @@ public final class Authenticator {
         try Task.checkCancellation()
 
         let credentialId = random(Self.credentialIdLength)
+        // Exportable only if the user turned it on, and never for OpenSSH or
+        // hmac-secret (LUKS): those stay in the Secure Enclave (§10).
+        let exportable = passkey && !rpId.hasPrefix("ssh:") && !wantsHmacSecret && makesExportablePasskeys()
         let publicKey: Data
+        var sealedKey: Data?
         do {
-            publicKey = try keys.createKey(id: credentialId)
+            if exportable {
+                (publicKey, sealedKey) = try makeExportableKey()
+            } else {
+                publicKey = try keys.createKey(id: credentialId)
+            }
         } catch {
             throw CTAPStatus.keyStoreFull
         }
@@ -398,7 +424,8 @@ public final class Authenticator {
             userName: user["name"]?.text, userDisplayName: user["displayName"]?.text,
             discoverable: passkey, created: Date(), signCount: 0, credProtect: credProtect,
             suggested: replaced.contains { $0.suggested == true } ? true : nil,
-            localName: replaced.lazy.compactMap(\.localName).first, hmacSecret: hmacSecret),
+            localName: replaced.lazy.compactMap(\.localName).first, hmacSecret: hmacSecret,
+            sealedKey: sealedKey, publicKey: exportable ? publicKey : nil),
             replacing: replaced.map(\.id))
         // Only after the metadata is gone: a failure leaves an unused key, never
         // an entry without its key.
@@ -498,15 +525,24 @@ public final class Authenticator {
             extensions.append(.init(.text("hmac-secret"), .bytes(try hmacRequest.output(credRandom))))
         }
 
-        let counter = try store.incrementCounter(id: credential.id)
+        // An exportable passkey always reports 0, as synced passkeys do, so it
+        // keeps working after an export (§10). The store still counts uses.
+        let stored = try store.incrementCounter(id: credential.id)
+        let counter = credential.exportable ? 0 : stored
         var authData = Self.rpIdHash(rpId)
         authData.append((silent ? 0 : Flags.up) | Flags.uv | (extensions.isEmpty ? 0 : Flags.ed))
         authData += Self.counterBytes(counter)
         if !extensions.isEmpty {
             authData += CBOR.map(extensions).encoded
         }
-        let signature = try await keys.sign(id: credential.id, data: authData + clientDataHash,
+        let signature: Data
+        if let sealed = credential.sealedKey {
+            signature = try await signExportable(sealed, data: authData + clientDataHash,
+                                                 reason: "Sign in to \(rpId)", authorization: token?.authorization)
+        } else {
+            signature = try await keys.sign(id: credential.id, data: authData + clientDataHash,
                                             reason: "Sign in to \(rpId)", authorization: token?.authorization)
+        }
 
         var response: [CBOR.Pair] = [
             .init(.int(1), .map([.text("id"): .bytes(credential.id), .text("type"): .text("public-key")])),
@@ -672,7 +708,7 @@ public final class Authenticator {
         var entry: [CBOR.Pair] = [
             .init(.int(6), .map(user)),
             .init(.int(7), .map([.text("id"): .bytes(credential.id), .text("type"): .text("public-key")])),
-            .init(.int(8), Self.coseKey(x963: try keys.publicKey(id: credential.id))),
+            .init(.int(8), Self.coseKey(x963: try credential.publicKey ?? keys.publicKey(id: credential.id))),
         ]
         if let credProtect = credential.credProtect { entry.append(.init(.int(10), .int(credProtect))) }
         return entry

@@ -26,6 +26,11 @@ type Phone struct {
 	// Photo is what photo.capture returns; BadSHA corrupts its checksum.
 	Photo  []byte
 	BadSHA bool
+	// Passkeys is what passkeys.export returns (the count of passkeys in it
+	// is PasskeyCount); nil answers no_passkeys. Decline answers declined.
+	Passkeys     []byte
+	PasskeyCount int
+	Decline      bool
 	// Camera, if set, answers camera.start; nil answers camera_unavailable.
 	Camera *Camera
 
@@ -272,6 +277,26 @@ func (p *Phone) serve(c net.Conn) {
 				sum[0] ^= 1
 			}
 			conn.WriteJSON(proto.PhotoEnd{T: "photo.end", ID: *m.ID, Stream: 1, SHA256: hex.EncodeToString(sum[:])})
+		case "passkeys.export":
+			switch {
+			case p.Decline:
+				conn.WriteJSON(proto.RemoteError{T: "error", ID: m.ID, Code: "declined"})
+				continue
+			case p.Passkeys == nil:
+				conn.WriteJSON(proto.RemoteError{T: "error", ID: m.ID, Code: "no_passkeys"})
+				continue
+			}
+			conn.WriteJSON(proto.PasskeysExportBegin{T: "passkeys.export.begin", ID: *m.ID, Stream: 7,
+				Size: len(p.Passkeys), MIME: "application/json", Count: p.PasskeyCount})
+			for off := 0; off < len(p.Passkeys); off += proto.MaxChunkData {
+				conn.WriteChunk(7, p.Passkeys[off:min(off+proto.MaxChunkData, len(p.Passkeys))])
+			}
+			sum := sha256.Sum256(p.Passkeys)
+			if p.BadSHA {
+				sum[0] ^= 1
+			}
+			conn.WriteJSON(proto.PasskeysExportEnd{T: "passkeys.export.end", ID: *m.ID, Stream: 7,
+				SHA256: hex.EncodeToString(sum[:])})
 		case "camera.start":
 			p.note(m.Type)
 			switch {

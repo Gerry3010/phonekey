@@ -99,7 +99,7 @@ struct CredentialsView: View {
             if credential.localName != nil, let original = credential.userName ?? credential.userDisplayName {
                 Text("On the site: \(original)").font(.caption).foregroundColor(.secondary)
             }
-            Text("\(credential.discoverable ? "Passkey" : "Security key") · \(credential.usageLine)")
+            Text("\(credential.discoverable ? "Passkey" : "Security key")\(credential.exportable ? " · exportable" : "") · \(credential.usageLine)")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }

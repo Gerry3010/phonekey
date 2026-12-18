@@ -28,6 +28,13 @@ final class AppModel: ObservableObject {
         didSet { UserDefaults.standard.set(photosAllowed, forKey: "photosAllowed") }
     }
 
+    /// New passkeys are exportable (§10 "Exportable passkeys"), off by default.
+    /// Never changes a passkey that exists.
+    @Published var exportablePasskeys: Bool {
+        didSet { UserDefaults.standard.set(exportablePasskeys, forKey: Self.exportableKey) }
+    }
+    private static let exportableKey = "exportablePasskeys"
+
     /// The webcam's own switch, off by default (§5 "camera"). Turning it off
     /// ends a running stream.
     @Published var webcamAllowed: Bool {
@@ -84,6 +91,8 @@ final class AppModel: ObservableObject {
     init() {
         photosAllowed = UserDefaults.standard.bool(forKey: "photosAllowed")
         webcamAllowed = UserDefaults.standard.bool(forKey: "webcamAllowed")
+        exportablePasskeys = UserDefaults.standard.bool(forKey: Self.exportableKey)
+        ExportFile.removeLeftovers()
         deskMode = UserDefaults.standard.bool(forKey: "deskMode")
         UIDevice.current.isBatteryMonitoringEnabled = true
         // The property initializer ran before monitoring was on and saw "unknown".
@@ -95,12 +104,14 @@ final class AppModel: ObservableObject {
         credentials = KeychainCredentialStore(keys: keys)
         fidoPrompts.credentials = credentials
         authenticator = Authenticator(store: credentials, keys: keys, ui: fidoPrompts, pins: KeychainPinStorage())
+        // Read where the authenticator runs; UserDefaults is thread-safe.
+        authenticator.makesExportablePasskeys = { UserDefaults.standard.bool(forKey: AppModel.exportableKey) }
 
         do {
             let identity = try Identity.load()
             let hello = HelloMessage.phone(appVersion: AppInfo.current.version,
                                            device: DeviceInfo.helloDevice,
-                                           features: ["status", "photo", "fido", "camera"])
+                                           features: ["status", "photo", "fido", "camera", "passkeys.export"])
             startupError = nil
             server = PhoneServer(identity: identity, registry: hosts, hello: hello, handler: { [weak self] request, session in
                 guard let self else { throw ErrorMessage(id: request.id, code: .internal) }
@@ -186,6 +197,8 @@ final class AppModel: ObservableObject {
             try await stopWebcam(request, session)
         case "camera.keyframe":
             try await webcamKeyframe(request, session)
+        case "passkeys.export":
+            try await exportPasskeys(request, session)
         default:
             throw ErrorMessage(id: request.id, code: .unknownType, message: "Unknown request \(request.t).")
         }
@@ -233,6 +246,81 @@ final class AppModel: ObservableObject {
     private func cancelCTAP(_ id: UInt64?, session: ObjectIdentifier) {
         guard let job = ctapJob, job.session == session, job.id == id else { return }
         job.task.cancel()
+    }
+
+    // MARK: Passkey export (§5 `passkeys.export`, §10 "Exportable passkeys")
+
+    /// The passkeys an export can offer.
+    func exportablePasskeyList() -> [StoredCredential] {
+        authenticator.exportablePasskeys()
+    }
+
+    /// The Bitwarden file of `credentials`, unwrapped under `touchID`, which
+    /// the caller invalidates after.
+    func exportFile(of credentials: [StoredCredential], touchID: LAContext) async throws -> Data {
+        try await authenticator.exportFile(of: credentials, authorization: touchID)
+    }
+
+    /// Touch ID that can unwrap exportable passkeys: on the device evaluated
+    /// for the keys' rule, so one Touch ID covers every key (§10).
+    func touchIDForExport(_ reason: String) async -> LAContext? {
+        let context = LAContext()
+        context.localizedFallbackTitle = ""
+        do {
+            #if targetEnvironment(simulator)
+            let ok = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason)
+            #else
+            let ok = try await context.evaluateAccessControl(try SecureEnclaveKeys.accessControl(),
+                                                             operation: .useKeySign, localizedReason: reason)
+            #endif
+            if ok { return context }
+        } catch {}
+        context.invalidate()
+        return nil
+    }
+
+    nonisolated private func exportPasskeys(_ request: Request, _ session: PhoneSession) async throws {
+        let id = request.id
+        guard (request.format ?? "bitwarden") == "bitwarden" else {
+            throw ErrorMessage(id: id, code: .unsupported, message: "format must be bitwarden.")
+        }
+        let (offered, stream) = try await MainActor.run { () -> ([StoredCredential], UInt32) in
+            let offered = authenticator.exportablePasskeys()
+            guard !offered.isEmpty else {
+                throw ErrorMessage(id: id, code: .noPasskeys, message: "There are no exportable passkeys.")
+            }
+            guard fidoPrompts.idle else {
+                throw ErrorMessage(id: id, code: .busy, message: "The phone is asking something else.")
+            }
+            fidoPrompts.hostName = session.hostKey.flatMap { hosts.name(for: $0) }
+            defer { nextStream &+= 1 }
+            return (offered, nextStream)
+        }
+        let (decision, picked, touchID) = await fidoPrompts.confirmExport(offered)
+        defer { touchID?.invalidate() }
+        switch decision {
+        case .approved: break
+        case .denied: throw ErrorMessage(id: id, code: .declined, message: "Declined on the phone.")
+        case .timedOut: throw ErrorMessage(id: id, code: .timeout, message: "No answer on the phone.")
+        }
+        guard let touchID else { throw ErrorMessage(id: id, code: .declined) }
+        let file: Data
+        do {
+            file = try await authenticator.exportFile(of: picked, authorization: touchID)
+        } catch {
+            await MainActor.run { fidoPrompts.requestFinished(succeeded: false) }
+            throw ErrorMessage(id: id, code: .internal, message: "The passkeys could not be exported.")
+        }
+        try await session.send(PasskeysExportBeginMessage(id: id, stream: stream, size: file.count, count: picked.count))
+        var offset = 0
+        while offset < file.count {
+            let end = min(offset + Wire.maxChunkData, file.count)
+            try await session.sendChunk(stream: stream, data: file[offset..<end])
+            offset = end
+        }
+        let digest = SHA256.hash(data: file).map { String(format: "%02x", $0) }.joined()
+        try await session.send(PasskeysExportEndMessage(id: id, stream: stream, sha256: digest))
+        await MainActor.run { fidoPrompts.requestFinished(succeeded: true) }
     }
 
     // MARK: PIN in the app (§10, "PIN (3c)")
