@@ -36,7 +36,10 @@ Das Zielgerät ist ein **iPhone 7 mit höchstens iOS 15.8**, das Deployment Targ
 
 ## Sicherheit
 
-- Private Schlüssel entstehen im Secure Enclave und verlassen ihn nie.
+- Private Schlüssel entstehen im Secure Enclave und verlassen ihn nie. Einzige Ausnahme: Passkeys,
+  die der Nutzer ausdrücklich exportierbar macht (Einstellung, ab Werk aus; `docs/protocol.md` §10
+  „Exportable passkeys“). Deren Schlüssel liegt nur ECIES-verschlüsselt an einen Secure-Enclave-Schlüssel
+  gebunden und ist nur beim Signieren oder Exportieren, nach Touch ID, im Speicher.
 - Keine Keys, Pairing-Secrets, Challenges oder Credential-IDs in Logs. `os_log`/`Logger` für so
   etwas nur mit `privacy: .private`.
 - Das Repo ist **public**: keine Secrets, Test-Credentials, Gerätenamen oder lokalen Pfade committen.

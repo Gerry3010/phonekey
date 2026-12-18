@@ -341,6 +341,54 @@ refusal does not turn into a loop. The webcam switch is the exception: after
 `camera.stream_enabled` is true. When the session ends (the app went to the
 background), the host reconnects and starts again while applications read.
 
+### passkeys.export (Passbubble)
+
+Hands exportable passkeys (§10, "Exportable passkeys") to the host as a
+Bitwarden JSON export, which Passbubble imports in its app and in `pwmgr`. A
+phone that offers it lists the feature `passkeys.export` in `hello`.
+
+```json
+{"t":"passkeys.export","id":8,"format":"bitwarden"}
+```
+
+- `format`: `bitwarden` (the default and the only one for now).
+- The phone shows a card naming the computer and listing its exportable
+  passkeys (site and account), all selected; the user can deselect some. Export
+  needs Touch ID; Decline answers `declined`, 60 s without an answer `timeout`.
+  Without any exportable passkey the phone answers `no_passkeys` and shows
+  nothing.
+- Passkeys in the Secure Enclave are never exported and not listed.
+
+On success the phone sends the file like a photo:
+
+```json
+{"t":"passkeys.export.begin","id":8,"stream":3,"size":2413,"mime":"application/json","count":2}
+{"t":"passkeys.export.end","id":8,"stream":3,"sha256":"<64 hex digits>"}
+```
+
+The host MUST check `size` and `sha256`. The file holds private keys in plain
+text: the host writes it only where the user said (`phonekey passkeys export`
+writes to stdout and refuses a terminal), for example straight into
+`pwmgr import --format bitwarden /dev/stdin`, and never logs it.
+
+The file:
+
+```json
+{"encrypted": false, "folders": [], "items": [{
+  "type": 1, "name": "github.com",
+  "login": {"username": "alice", "uris": [{"uri": "https://github.com"}],
+    "fido2Credentials": [{
+      "credentialId": "b64.<credential id, base64url>",
+      "keyType": "public-key", "keyAlgorithm": "ECDSA", "keyCurve": "P-256",
+      "keyValue": "<PKCS#8 DER of the private key with its public key, base64url>",
+      "rpId": "github.com", "rpName": "GitHub",
+      "userHandle": "<user.id, base64url>", "userName": "alice", "userDisplayName": "Alice",
+      "counter": "0", "discoverable": "true", "creationDate": "2026-12-18T10:00:00.000Z"}]}}]}
+```
+
+One item per passkey; `name` is the site's name if it sent one, else `rp.id`.
+Names the user gave on the phone stay on the phone.
+
 ### error
 
 ```json
@@ -361,6 +409,9 @@ background), the host reconnects and starts again while applications read.
 | `unsupported` | a requested value is not supported (`camera`, `quality`, `fps`) |
 | `busy` | the phone is already handling a conflicting request |
 | `capture_failed` | taking the photo failed |
+| `declined` | the user declined on the phone (`passkeys.export`) |
+| `timeout` | the user did not answer within 60 s (`passkeys.export`) |
+| `no_passkeys` | there is nothing to export (`passkeys.export`) |
 | `internal` | anything else |
 
 ### fido
@@ -802,6 +853,50 @@ command) answers `0x01` (`INVALID_COMMAND`).
 The phone shows the host's name and waits for a tap: `0x00`. Declined: `0x27`.
 No answer within 60 s: `0x2F`.
 
+### Exportable passkeys and moving to Passbubble
+
+Passkeys in the Secure Enclave can never leave it; not even the app can read
+their private key. To move them to another authenticator such as Passbubble,
+the phone offers two things:
+
+**Moving the existing ones (migration help).** In the app, "Move to Passbubble"
+lists the passkeys by site with the steps: sign in at the site with PhoneKey,
+add a passkey from Passbubble in the site's security settings, then mark the
+site as moved, which deletes the PhoneKey passkey after a confirmation (as in
+credential management). Nothing secret leaves the phone, and the host sees
+nothing of it.
+
+**Exportable passkeys (opt-in, for new ones).** An app setting, off by default,
+makes new passkeys exportable. It applies to discoverable credentials whose
+`rp.id` does not start with `ssh:` and that do not ask for `hmac-secret`; every
+other credential still goes into the Secure Enclave (OpenSSH keys and LUKS stay
+as they are). An exportable passkey:
+
+- has a P-256 key made in software. Its PKCS#8 form is stored only encrypted to
+  a Secure Enclave key of its own (ECIES, as for `hmac-secret` and the PIN),
+  with the same Touch ID rule as the passkeys. Using it needs the same one
+  Touch ID as an Enclave passkey: that Touch ID decrypts the key, the app
+  signs, and the plain key is wiped right after. It exists in plain text only
+  in the app's memory, during a signature or an export.
+- always reports the signature counter `0`, as synced passkeys and Passbubble
+  do, so it keeps working at a site after being exported, without the site
+  seeing a counter go backwards.
+- is marked as exportable in the app's key list. The setting never changes a
+  passkey that already exists.
+
+Export takes one of two ways, both after Touch ID on the phone and with the
+user picking the passkeys:
+
+1. **To a computer**: `passkeys.export` (§5), for example
+   `phonekey passkeys export | pwmgr import --format bitwarden /dev/stdin`.
+2. **On the phone**: "Export to Passbubble" writes the same Bitwarden file into
+   the app's temporary folder (complete file protection) and opens the share
+   sheet (Passbubble, AirDrop, Files). The app deletes its copy as soon as the
+   sheet closes and warns that the file holds private keys in plain text.
+
+An exported passkey stays on the phone until the user deletes it; both copies
+then work. Exporting does not change it.
+
 ### Other commands
 
 `authenticatorReset` (`0x07`) answers `0x30` (`NOT_ALLOWED`): credentials are
@@ -836,3 +931,4 @@ LUKS passphrase: the secret exists only on the phone. Once a PIN exists (3c),
 | 1 + `fido`, Phase 3 | Authenticator behaviour of steps 3a–3c in §10 (`hmac-secret`, `pinUvAuthToken`, credential management, PIN). No message changes. |
 | 1 + `camera` | `camera.start`, `camera.started`, `camera.keyframe`, `camera.changed`, `camera.stop`, `camera.stopped`, new `status` fields and error codes (Phase 4) |
 | 1 + `camera`, preview | `camera.changed` may carry `camera` (switched on the phone); `camera.start` without `camera` uses the camera picked in the app; the app's preview (Phase 4a) |
+| 1 + `passkeys.export` | `passkeys.export`, `.begin`, `.end`, error codes `declined`, `timeout`, `no_passkeys`; exportable passkeys and the migration help (§10) |

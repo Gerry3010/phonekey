@@ -71,5 +71,6 @@ The exact format is in [protocol.md](protocol.md).
    - U2F/CTAP1: only if a service needs it.
 4. **Webcam and microphone**, in two steps: 4a the camera as a webcam (H.264 from the phone, `v4l2loopback` on Linux, protocol §5 "camera"; front or back camera, 720p by default and 1080p on request), 4b the microphone as a PipeWire source.
 5. **macOS host (optional).** Needs a DriverKit virtual HID device and an entitlement from Apple.
+6. **Moving passkeys to Passbubble** (protocol §10 "Exportable passkeys", §5 `passkeys.export`): a migration help for the passkeys in the Secure Enclave, which can never be exported, and opt-in exportable passkeys for new ones, exported as a Bitwarden file to a computer (`pwmgr import`) or through the share sheet.
 
 An approval button for coding agents was considered and dropped: Touch ID is only used for the security key.

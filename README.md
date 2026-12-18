@@ -80,6 +80,12 @@ docs/           architecture, wire protocol, test vectors
 
 - Private keys are created in the Secure Enclave and never leave it. Every
   signature needs Touch ID.
+- Exception, only if you turn it on: exportable passkeys, so they can move to a
+  password manager such as Passbubble. Their key is made in software and stored
+  encrypted to a Secure Enclave key; it is in plain text in the app's memory
+  while it signs or is exported. Every use and every export needs Touch ID, and
+  export also needs you to pick the passkeys on the phone. Off by default;
+  OpenSSH and LUKS keys always stay in the Secure Enclave.
 - The `hmac-secret` behind a LUKS unlock is different: the Secure Enclave cannot
   compute HMAC, so for that moment the 32-byte secret exists in plain text in
   the app's memory. At rest it is encrypted to the credential's Secure Enclave
