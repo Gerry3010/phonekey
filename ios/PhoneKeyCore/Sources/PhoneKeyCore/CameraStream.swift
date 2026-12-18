@@ -46,11 +46,16 @@ public struct CameraStreamRequest: Equatable, Sendable {
 
     public static let fpsRange = 15...30
 
-    /// Unknown values answer `unsupported`.
-    public init(_ request: Request) throws {
+    /// Unknown values answer `unsupported`. Without `camera` the stream uses
+    /// `defaultCamera`, the one picked in the app (§5).
+    public init(_ request: Request, defaultCamera: Camera = .front) throws {
         let id = request.id
-        guard let camera = Camera(rawValue: request.camera ?? "front") else {
-            throw ErrorMessage(id: id, code: .unsupported, message: "camera must be front or back.")
+        var camera = defaultCamera
+        if let name = request.camera {
+            guard let named = Camera(rawValue: name) else {
+                throw ErrorMessage(id: id, code: .unsupported, message: "camera must be front or back.")
+            }
+            camera = named
         }
         switch (request.quality, request.videoQuality ?? "720p") {
         case (nil, "720p"): maxSize = .p720
@@ -83,6 +88,13 @@ public struct CameraStreamRequest: Equatable, Sendable {
         // Linear between 15 fps (×0.625) and 30 fps (×1).
         let factor = 0.625 + 0.375 * Double(min(max(fps, 15), 30) - 15) / 15
         return Int(full * factor)
+    }
+
+    /// The encoder's hard cap in bytes per second, measured over one second:
+    /// the average itself. A looser cap (1.5×) let the iPhone 7 run at it, about
+    /// 12 instead of 8 Mbit/s at 1080p; keyframes still fit in the second.
+    public static func dataRateLimit(forBitrate bitrate: Int) -> Int {
+        bitrate / 8
     }
 }
 

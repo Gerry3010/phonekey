@@ -53,8 +53,11 @@ diagrams of every flow is in [docs/how-it-works.de.html](docs/how-it-works.de.ht
   PINs in a row blocking until the phone reconnects.
 - **Phase 4a (in progress):** the phone as a webcam. `phonekey camera run`
   shows it on Linux as a v4l2loopback device; the phone sends H.264 (front or
-  back camera, 720p or 1080p) while an application reads it. Verified against
-  the Simulator's test pattern in an Ubuntu VM; not yet on the iPhone 7.
+  back camera, 720p or 1080p) while an application reads it. The app shows the
+  picture as it is sent, switches cameras during a stream, and has a preview
+  to aim the camera and pick the one computers get. Streaming is verified on
+  the iPhone 7 with real Linux (front camera, 720p and 1080p in Chrome); the
+  preview and the switch so far against the Simulator's test pattern.
 
 The roadmap is in [docs/architecture.md](docs/architecture.md#roadmap).
 
