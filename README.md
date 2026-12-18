@@ -55,6 +55,11 @@ diagrams of every flow is in [docs/how-it-works.de.html](docs/how-it-works.de.ht
   shows it on Linux as a v4l2loopback device; the phone sends H.264 (front or
   back camera, 720p or 1080p) while an application reads it. Verified against
   the Simulator's test pattern in an Ubuntu VM; not yet on the iPhone 7.
+- **Passkeys to Passbubble (in progress):** opt-in exportable passkeys, exported
+  as a Bitwarden file (`phonekey passkeys export | pwmgr import --format bitwarden
+  /dev/stdin`, or the share sheet on the phone), and a migration help for the
+  passkeys in the Secure Enclave, which never leave it. Verified against the
+  Simulator in an Ubuntu VM and with Passbubble's importer; not yet on the iPhone 7.
 
 The roadmap is in [docs/architecture.md](docs/architecture.md#roadmap).
 

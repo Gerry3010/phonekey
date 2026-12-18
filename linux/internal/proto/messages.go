@@ -102,6 +102,8 @@ type Request struct {
 	Camera       string   `json:"camera,omitempty"`
 	MaxDimension *int     `json:"max_dimension,omitempty"`
 	Quality      *float64 `json:"quality,omitempty"`
+	// passkeys.export: the file format ("bitwarden").
+	Format string `json:"format,omitempty"`
 	// ctap.request: CTAPHID command and payload.
 	Cmd  *int   `json:"cmd,omitempty"`
 	Data []byte `json:"data,omitempty"`
@@ -191,6 +193,24 @@ type PhotoBegin struct {
 }
 
 type PhotoEnd struct {
+	T      string `json:"t"`
+	ID     uint64 `json:"id"`
+	Stream uint32 `json:"stream"`
+	SHA256 string `json:"sha256"`
+}
+
+// PasskeysExportBegin announces the export file on Stream (§5 passkeys.export).
+type PasskeysExportBegin struct {
+	T      string `json:"t"`
+	ID     uint64 `json:"id"`
+	Stream uint32 `json:"stream"`
+	Size   int    `json:"size"`
+	MIME   string `json:"mime"`
+	Count  int    `json:"count"`
+}
+
+// PasskeysExportEnd closes the export file with its SHA-256.
+type PasskeysExportEnd struct {
 	T      string `json:"t"`
 	ID     uint64 `json:"id"`
 	Stream uint32 `json:"stream"`

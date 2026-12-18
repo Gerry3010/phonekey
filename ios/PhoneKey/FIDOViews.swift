@@ -164,6 +164,9 @@ struct FIDOPromptOverlay: View {
         case let .pin(p):
             pinCard(p)
 
+        case let .export(credentials):
+            exportCard(credentials)
+
         case let .deletion(credential):
             Text("Delete this passkey?").font(.title3.bold())
             site(credential.rpId, name: ownSiteName(credential.rpId))
@@ -195,6 +198,58 @@ struct FIDOPromptOverlay: View {
                 .multilineTextAlignment(.center)
                 .foregroundColor(.secondary)
             buttons(primary: "Use PhoneKey", action: prompts.acknowledge)
+        }
+    }
+
+    /// passkeys.export: pick the passkeys, then Touch ID (§5).
+    @ViewBuilder
+    private func exportCard(_ credentials: [StoredCredential]) -> some View {
+        Text("Export passkeys").font(.title3.bold())
+        explanation("The computer gets the private keys of the passkeys you pick, for example to import "
+            + "them into Passbubble. Anyone with them can sign in as you.")
+        let rows = VStack(spacing: 0) {
+            ForEach(credentials) { credential in
+                Button {
+                    if prompts.exportSelection.contains(credential.id) {
+                        prompts.exportSelection.remove(credential.id)
+                    } else {
+                        prompts.exportSelection.insert(credential.id)
+                    }
+                } label: {
+                    HStack {
+                        Image(systemName: prompts.exportSelection.contains(credential.id)
+                            ? "checkmark.circle.fill" : "circle")
+                            .foregroundColor(.accentColor)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(credential.rpId).foregroundColor(.primary).lineLimit(1)
+                            Text(credential.accountLabel).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                        }
+                        Spacer()
+                    }
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(prompts.authenticating)
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color(.tertiarySystemBackground)))
+        Group {
+            if credentials.count > 4 {
+                ScrollView { rows }.frame(height: 240)
+            } else {
+                rows
+            }
+        }
+        VStack(spacing: 8) {
+            Button(action: prompts.authenticate) {
+                Label("Export with Touch ID", systemImage: "touchid").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(prompts.authenticating || prompts.exportSelection.isEmpty)
+            declineButton()
         }
     }
 

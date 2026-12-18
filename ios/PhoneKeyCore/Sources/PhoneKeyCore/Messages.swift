@@ -54,12 +54,14 @@ public struct Request: Decodable, Equatable {
     public var fps: Int?
     /// camera.keyframe and camera.stop: the stream.
     public var stream: UInt32?
+    /// passkeys.export: the file format ("bitwarden").
+    public var format: String?
     /// ctap.request: CTAPHID command and payload (base64 in JSON).
     public var cmd: Int?
     public var data: Data?
 
     enum CodingKeys: String, CodingKey {
-        case t, id, camera, quality, fps, stream, cmd, data
+        case t, id, camera, quality, fps, stream, format, cmd, data
         case maxDimension = "max_dimension"
     }
 }
@@ -79,6 +81,7 @@ extension Request {
         }
         fps = try c.decodeIfPresent(Int.self, forKey: .fps)
         stream = try c.decodeIfPresent(UInt32.self, forKey: .stream)
+        format = try c.decodeIfPresent(String.self, forKey: .format)
         cmd = try c.decodeIfPresent(Int.self, forKey: .cmd)
         data = try c.decodeIfPresent(Data.self, forKey: .data)
     }
@@ -207,6 +210,9 @@ public enum ErrorCode: String, Encodable {
     case unsupported
     case busy
     case captureFailed = "capture_failed"
+    case declined
+    case timeout
+    case noPasskeys = "no_passkeys"
     case `internal`
 }
 
@@ -289,5 +295,36 @@ public struct CameraStoppedMessage: Encodable, Equatable {
         self.id = id
         self.stream = stream
         self.reason = reason
+    }
+}
+
+// MARK: Passkey export (docs/protocol.md §5 `passkeys.export`)
+
+public struct PasskeysExportBeginMessage: Encodable, Equatable {
+    public var t = "passkeys.export.begin"
+    public var id: UInt64?
+    public var stream: UInt32
+    public var size: Int
+    public var mime = "application/json"
+    public var count: Int
+
+    public init(id: UInt64?, stream: UInt32, size: Int, count: Int) {
+        self.id = id
+        self.stream = stream
+        self.size = size
+        self.count = count
+    }
+}
+
+public struct PasskeysExportEndMessage: Encodable, Equatable {
+    public var t = "passkeys.export.end"
+    public var id: UInt64?
+    public var stream: UInt32
+    public var sha256: String
+
+    public init(id: UInt64?, stream: UInt32, sha256: String) {
+        self.id = id
+        self.stream = stream
+        self.sha256 = sha256
     }
 }

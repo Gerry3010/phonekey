@@ -163,6 +163,45 @@ final class SecureEnclaveKeys: CredentialKeys {
         return plain
     }
 
+    /// An exportable passkey's key, or one for an export (§10): decrypted with
+    /// the wrap key under the card's Touch ID, which it takes and uses up as
+    /// `sign` does. An `authorization` passed in (a token's, an export's)
+    /// stays alive for its owner to invalidate.
+    func unwrap(id: Data, ciphertext: Data, reason: String, authorization: TouchIDAuthorization?) async throws -> Data {
+        let given = authorization as? LAContext
+        let context = given ?? handoff?.take() ?? LAContext()
+        context.localizedReason = reason
+        context.localizedCancelTitle = "Cancel"
+        context.localizedFallbackTitle = ""
+        defer { if given == nil { context.invalidate() } }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let query: [String: Any] = [
+                        kSecClass as String: kSecClassKey,
+                        kSecAttrApplicationTag as String: Self.tag(id),
+                        kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+                        kSecReturnRef as String: true,
+                        kSecUseAuthenticationContext as String: context,
+                    ]
+                    var item: CFTypeRef?
+                    guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let item else {
+                        return continuation.resume(throwing: CTAPStatus.noCredentials)
+                    }
+                    var error: Unmanaged<CFError>?
+                    if let plain = SecKeyCreateDecryptedData(item as! SecKey, Self.ecies,
+                                                             ciphertext as CFData, &error) as Data? {
+                        continuation.resume(returning: plain)
+                    } else {
+                        continuation.resume(throwing: CTAPStatus.operationDenied)
+                    }
+                }
+            }
+        } onCancel: {
+            context.invalidate()
+        }
+    }
+
     /// Credential management lists public keys: no Touch ID may come up.
     func publicKey(id: Data) throws -> Data {
         let context = LAContext()
