@@ -57,11 +57,17 @@ private struct MainView: View {
                     Button {
                         model.deskMode = true
                     } label: {
-                        Label("Start desk mode", systemImage: "moon.fill")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
+                        // Icon and text by hand: a Label in a list keeps room for
+                        // its icon without drawing it, which pushes the text right.
+                        HStack(spacing: 8) {
+                            Image(systemName: "moon.fill")
+                            Text("Start desk mode")
+                        }
+                        .font(.body.weight(.semibold))
+                        .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
+                    .tint(.blue)
                     .controlSize(.large)
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
